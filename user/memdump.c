@@ -60,6 +60,48 @@ main(int argc, char *argv[])
 void
 memdump(char *fmt, char *data)
 {
-  // Your code here.
-
+  char *p = data;
+  
+  for (int i = 0; fmt[i] != '\0'; i++) {
+    switch (fmt[i]) {
+      case 'i': {
+        // 32位整数，十进制
+        int value;
+        memcpy(&value, p, 4);
+        printf("%d\n", value);
+        p += 4;
+        break;
+      }
+      case 'p': {
+        uint value;
+        memcpy(&value, p, 8);
+        printf("%x\n", value);
+        p += 8;
+        break;
+      }
+      case 'h': {
+        short value;
+        memcpy(&value, p, 2);
+        printf("%d\n", value);
+        p += 2;
+        break;
+      }
+      case 'c': {
+        printf("%c\n", *p);
+        p += 1;
+        break;
+      }
+      case 's': {
+        char *str;
+        memcpy(&str, p, sizeof(char *));
+        printf("%s\n", str);
+        p += sizeof(char *);
+        break;
+      }
+      case 'S': {
+        printf("%s\n", p);
+        return;
+      }
+    }
+  }
 }
