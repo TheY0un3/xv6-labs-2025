@@ -1,0 +1,17 @@
+#0  syscall () at kernel/syscall.c:133
+#1  0x0000000080001aa6 in usertrap () at kernel/trap.c:68
+#2  0x0000003ffffff09c in ?? ()
+
+
+0xf
+Open()
+
+0
+User mode
+
+lw a3,0(zero); register a3 corresponds to num
+
+The kernel crashes because it tries to load from address 0, which is not mapped in the kernel address space. scause=0xd (13) confirms it's a load page fault.
+
+init
+1

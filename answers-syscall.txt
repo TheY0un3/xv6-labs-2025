@@ -1,0 +1,1 @@
+5. The kernel crashes because it tries to load from address 0, which is not mapped in the kernel address space. scause=0xd (13) confirms it's a load page fault.

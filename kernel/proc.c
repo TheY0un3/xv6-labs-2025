@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "syscall.h"
 
 struct cpu cpus[NCPU];
 
@@ -124,7 +125,8 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
-
+  p->sandbox_mask = 0;
+  memset(p->allowed_path, 0, MAXPATH);
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
     freeproc(p);
@@ -272,7 +274,9 @@ kfork(void)
     return -1;
   }
   np->sz = p->sz;
-
+  np->sandbox_mask = p->sandbox_mask;
+  safestrcpy(np->allowed_path, p->allowed_path, MAXPATH);
+  np->parent = p;
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
 

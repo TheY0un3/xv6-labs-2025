@@ -15,9 +15,23 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "fcntl.h"
-
+#include "syscall.h"
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
+static int
+streq(const char *s1, const char *s2)
+{
+  // 同时遍历两个字符串
+  while(*s1 && *s2) {
+    if(*s1 != *s2)
+      return 0;  // 发现不同字符，返回假
+    s1++;
+    s2++;
+  }
+  // 两个字符串都应该到达结尾
+  return (*s1 == '\0' && *s2 == '\0');
+}
+
 static int
 argfd(int n, int *pfd, struct file **pf)
 {
@@ -308,11 +322,24 @@ sys_open(void)
   int fd, omode;
   struct file *f;
   struct inode *ip;
-  int n;
+  struct proc *p = myproc();
 
-  argint(1, &omode);
-  if((n = argstr(0, path, MAXPATH)) < 0)
+  if(argstr(0, path, MAXPATH) < 0)
     return -1;
+
+  // 沙箱检查
+  if((p->sandbox_mask & (1 << SYS_open)) != 0) {
+    // 检查是否有允许的路径
+    if(streq(p->allowed_path, "-")) {
+      return -1;  // "-" 表示禁止所有
+    }
+    // 检查路径是否匹配允许的路径
+    if(!streq(path, p->allowed_path)) {
+      return -1;
+    }
+  }
+  
+  argint(1, &omode);
 
   begin_op();
 
@@ -369,18 +396,27 @@ sys_open(void)
 
   return fd;
 }
-
 uint64
 sys_mkdir(void)
 {
   char path[MAXPATH];
   struct inode *ip;
 
+  // 获取路径参数
+  if(argstr(0, path, MAXPATH) < 0)
+    return -1;
+
   begin_op();
-  if(argstr(0, path, MAXPATH) < 0 || (ip = create(path, T_DIR, 0, 0)) == 0){
+  
+  // 调用 create 函数创建目录
+  // T_DIR = 1 表示目录类型
+  ip = create(path, T_DIR, 0, 0);
+  
+  if(ip == 0){
     end_op();
     return -1;
   }
+  
   iunlockput(ip);
   end_op();
   return 0;
@@ -437,11 +473,23 @@ sys_exec(void)
   char path[MAXPATH], *argv[MAXARG];
   int i;
   uint64 uargv, uarg;
+  struct proc *p = myproc();
 
-  argaddr(1, &uargv);
   if(argstr(0, path, MAXPATH) < 0) {
     return -1;
   }
+
+  if((p->sandbox_mask & (1 << SYS_exec)) != 0) {
+    if(streq(p->allowed_path, "-")) {
+      return -1;
+    }
+    if(!streq(path, p->allowed_path)) {
+      return -1;
+    }
+  }
+
+  argaddr(1, &uargv);
+
   memset(argv, 0, sizeof(argv));
   for(i=0;; i++){
     if(i >= NELEM(argv)){

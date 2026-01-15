@@ -6,7 +6,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "vm.h"
-
+#include "syscall.h"
 uint64
 sys_exit(void)
 {
@@ -104,4 +104,28 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+
+uint64
+sys_interpose(void)
+{
+    int mask = 0;  // 初始化为0
+    char path[MAXPATH];
+    struct proc *p = myproc();
+    
+    // 获取掩码参数
+    argint(0, &mask);
+    p->sandbox_mask = mask;
+    
+    // 获取路径参数
+    memset(p->allowed_path, 0, MAXPATH);
+    if(argstr(1, path, MAXPATH) >= 0) {
+        safestrcpy(p->allowed_path, path, MAXPATH);
+    } else {
+        // 没有提供路径名，设置为默认值 "-"
+        safestrcpy(p->allowed_path, "-", MAXPATH);
+    }
+    
+    return 0;
 }
