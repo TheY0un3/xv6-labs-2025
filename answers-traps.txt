@@ -1,0 +1,48 @@
+# Lab: traps - Answers
+
+## RISC-V assembly
+
+### Question 1: Which registers contain arguments to functions? For example, which register holds 13 in main's call to printf?
+- **Answer:** `a2`
+- **Explanation:** In the assembly at line 24 of call.asm: `li a2,13`. According to RISC-V calling convention, registers a0-a7 hold the first 8 integer arguments. Here a2 holds the value 13, which is the third argument to printf.
+
+### Question 2: Where is the call to function f in the assembly code for main? Where is the call to g?
+- **Answer:** There are no explicit call instructions. The compiler has inlined both functions.
+- **Explanation:** 
+  1. The function g() simply adds 3 to its input (line 6: `addiw a0,a0,3`).
+  2. The function f() returns g(x), but after optimization, f's assembly is identical to g's (line 14: `addiw a0,a0,3`).
+  3. In main, the expression f(8)+1 is computed at compile time to be 12, and this value is directly loaded into register a1 (line 26: `li a1,12`). No actual function calls are generated.
+
+### Question 3: At what address is the function printf located?
+- **Answer:** `0x6f6`
+- **Explanation:** The call to printf in main uses `jal 6f6 <printf>` (line 30). The address 0x6f6 is where the printf function begins.
+
+### Question 4: What value is in the register ra just after the jalr to printf in main?
+- **Answer:** `0x34`
+- **Explanation:** The instruction at address 0x30 is `jal 6f6 <printf>`. The jal instruction stores the address of the next instruction (which is at 0x34) into register ra before jumping. So ra = 0x34 after the jal executes.
+
+### Question 5: Output analysis with little-endian
+**Code:** `unsigned int i = 0x00646c72; printf("H%x Wo%s", 57616, (char *) &i);`
+
+**5.1 What is the output?**
+- **Answer:** `He110 World`
+- **Explanation:** 
+  1. 57616 in hexadecimal is 0xe110, so %x prints "e110".
+  2. i = 0x00646c72. In little-endian, bytes are stored from least significant to most significant:
+     - 0x72 = 'r'
+     - 0x6c = 'l'
+     - 0x64 = 'd'
+     - 0x00 = '\0' (string terminator)
+     So the string pointed to by (char *)&i is "rld".
+  3. Combined: "H" + "e110" + " Wo" + "rld" = "He110 World"
+
+**5.2 If RISC-V were big-endian, what would you set i to for the same output? Would 57616 need to change?**
+- **Answer for i:** `0x726c6400`
+- **Answer for 57616:** No change needed.
+- **Explanation:** 
+  1. In big-endian, bytes are stored from most significant to least significant. To get the character sequence 'r', 'l', 'd', '\0' in memory, we need 0x72, 0x6c, 0x64, 0x00 in that order, which is the integer 0x726c6400.
+  2. 57616 is a numeric value whose binary representation is independent of byte order, so it doesn't need to change.
+
+### Question 6: What will be printed after 'y=' in `printf("x=%d y=%d", 3);` and why?
+- **Answer:** An unpredictable value (garbage).
+- **Explanation:** printf is a variadic function. The first argument (3) is placed in register a0. The format string expects two integers, so printf will attempt to read the second integer from register a1. However, the caller only provided one argument and didn't set a1, so a1 contains whatever value was previously in that register, leading to unpredictable output for y.

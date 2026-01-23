@@ -81,9 +81,38 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2)
+  if(which_dev == 2){
+    // 时钟中断
+    
+    if(p->alarm_on && p->alarm_interval > 0) {
+      // 确保计数不会溢出
+      if(p->alarm_ticks < 1000000) {
+        p->alarm_ticks++;
+      }
+      
+      // 检查是否需要触发警报处理程序
+      // 注意：handler 地址可能为 0（根据作业说明）
+      if(p->alarm_ticks >= p->alarm_interval && 
+         p->alarm_trapframe == 0) {  // 移除了 handler != 0 检查
+        
+        // 分配内存保存当前 trapframe
+        p->alarm_trapframe = (struct trapframe*)kalloc();
+        
+        if(p->alarm_trapframe) {
+          // 保存当前状态
+          *p->alarm_trapframe = *p->trapframe;
+          
+          // 修改程序计数器以跳转到警报处理程序
+          p->trapframe->epc = p->alarm_handler;
+          
+          // 重要：不在这里重置 alarm_ticks！
+          // 等待 sigreturn 时重置
+        }
+      }
+    }
     yield();
-
+  }
+    
   prepare_return();
 
   // the user page table to switch to, for trampoline.S

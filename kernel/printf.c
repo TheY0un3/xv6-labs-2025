@@ -25,6 +25,29 @@ static struct {
 
 static char digits[] = "0123456789abcdef";
 
+void
+backtrace(void)
+{
+  printf("backtrace:\n");
+  
+  uint64 fp = r_fp();
+  uint64 stack_page = PGROUNDDOWN(fp);
+  
+  while (fp < stack_page + PGSIZE) {
+    uint64 ra = *(uint64*)(fp - 8);
+    
+    printf("%p\n", (void*)ra);
+    
+    uint64 prev_fp = *(uint64*)(fp - 16);
+    
+    if (prev_fp <= fp || prev_fp >= stack_page + PGSIZE) {
+      break;
+    }
+    
+    fp = prev_fp;
+  }
+}
+
 static void
 printint(long long xx, int base, int sign)
 {
