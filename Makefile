@@ -1,4 +1,3 @@
-
 # To compile and run with a lab solution, set the lab name in conf/lab.mk
 # (e.g., LAB=util).  Run make grade to test solution with the lab's
 # grade script (e.g., grade-lab-util).
@@ -30,7 +29,8 @@ OBJS = \
   $K/sysfile.o \
   $K/kernelvec.o \
   $K/plic.o \
-  $K/virtio_disk.o
+  $K/virtio_disk.o \
+  $K/cow.o 
 
 OBJS_KCSAN = \
   $K/start.o \
@@ -88,7 +88,6 @@ LD = $(TOOLPREFIX)ld
 OBJCOPY = $(TOOLPREFIX)objcopy
 OBJDUMP = $(TOOLPREFIX)objdump
 
-CFLAGS = -Wall -Werror -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 CFLAGS = -Wall -Werror -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 
 ifdef LAB
@@ -197,16 +196,12 @@ UPROGS=\
 	$U/_forphan\
 	$U/_dorphan\
 
-
-
 ifeq ($(LAB),util)
 UPROGS += \
 	$U/_sleep\
 	$U/_sixfive\
 	$U/_find
 endif
-### ENDIF
-
 
 ifeq ($(LAB),syscall)
 UPROGS += \
@@ -268,7 +263,6 @@ ifeq ($(LAB),fs)
 UPROGS += \
 	$U/_bigfile
 endif
-
 
 ifeq ($(LAB),mmap)
 UPROGS += \

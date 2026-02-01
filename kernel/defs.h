@@ -59,6 +59,11 @@ void            ireclaim(int);
 void*           kalloc(void);
 void            kfree(void *);
 void            kinit(void);
+void            krefinc(void*);
+void            decref_and_maybe_free(void*);
+int             krefcount(void*);
+void            show_memory_status(void);
+extern uint8    refcnt[];
 
 // log.c
 void            initlog(int, struct superblock*);
@@ -142,6 +147,7 @@ void            trapinit(void);
 void            trapinithart(void);
 extern struct spinlock tickslock;
 void            prepare_return(void);
+int             cowfault(uint64, pagetable_t);
 
 // uart.c
 void            uartinit(void);
@@ -169,6 +175,7 @@ int             copyin(pagetable_t, char *, uint64, uint64);
 int             copyinstr(pagetable_t, char *, uint64, uint64);
 int             ismapped(pagetable_t, uint64);
 uint64          vmfault(pagetable_t, uint64, int);
+uint64          cowhandler(pagetable_t, uint64);
 
 // plic.c
 void            plicinit(void);

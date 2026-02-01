@@ -63,6 +63,31 @@ sys_sbrk(void)
 }
 
 uint64
+sys_sbrklazy(void)
+{
+  int n;
+  struct proc *p = myproc();
+  uint64 addr = p->sz;
+
+  // 【修复】argint是void函数，不能检查返回值
+  argint(0, &n);  // 直接调用，不检查返回值
+  
+  if(n > 0) {
+    // 惰性分配：只增加进程大小
+    if(p->sz + n > MAXVA)
+      return -1;
+    p->sz += n;
+  } else if(n < 0) {
+    // 缩小：需要释放内存
+    if((p->sz + n) < 0)
+      return -1;
+    p->sz = uvmdealloc(p->pagetable, p->sz, p->sz + n);
+  }
+  
+  return addr;
+}
+
+uint64
 sys_pause(void)
 {
   int n;

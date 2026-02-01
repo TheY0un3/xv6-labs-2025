@@ -16,6 +16,9 @@ void kernelvec();
 
 extern int devintr();
 
+// ========== 【新增】声明cowhandler函数 ==========
+uint64 cowhandler(pagetable_t pagetable, uint64 va);  // 声明来自vm.c
+
 void
 trapinit(void)
 {
@@ -68,15 +71,33 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
-  } else if((r_scause() == 15 || r_scause() == 13) &&
-            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
-    // page fault on lazily-allocated page
+  } else if(r_scause() == 13 || r_scause() == 15) {
+    // ========== 【关键修改】COW缺页处理 ==========
+    uint64 va = r_stval();
+    
+    // 首先尝试COW处理
+    uint64 pa = cowhandler(p->pagetable, va);
+    
+    if(pa != 0) {
+      // COW处理成功，继续执行
+      goto resume;
+    }
+    
+    // 【修复这里】对于惰性分配，读缺页和写缺页都应该处理
+    if(va < p->sz) {  // 检查地址是否在进程大小范围内
+      if(vmfault(p->pagetable, va, 1) != 0) {
+        goto resume;
+      }
+    }
+    
+    // 两种处理都失败，杀死进程
+    setkilled(p);
+    
   } else {
-    printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
-    printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
     setkilled(p);
   }
 
+resume:
   if(killed(p))
     kexit(-1);
 
@@ -146,7 +167,8 @@ kerneltrap()
     panic("kerneltrap: interrupts enabled");
 
   if((which_dev = devintr()) == 0){
-    // interrupt or trap from an unknown source
+    // 【注意】内核态也可能遇到COW页面错误，但xv6中这种情况很少
+    // 如果发生，通常是bug
     printf("scause=0x%lx sepc=0x%lx stval=0x%lx\n", scause, r_sepc(), r_stval());
     panic("kerneltrap");
   }
@@ -216,4 +238,3 @@ devintr()
     return 0;
   }
 }
-
