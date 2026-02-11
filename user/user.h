@@ -24,6 +24,7 @@ int getpid(void);
 char* sys_sbrk(int,int);
 int pause(int);
 int uptime(void);
+int symlink(const char*, const char*);  // 添加符号链接系统调用声明
 
 // ulib.c
 int stat(const char*, struct stat*);

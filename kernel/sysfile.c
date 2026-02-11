@@ -16,6 +16,63 @@
 #include "file.h"
 #include "fcntl.h"
 
+// 辅助函数：递归跟随符号链接
+static struct inode*
+follow_symlink(struct inode *ip, int omode, int depth)
+{
+  // 防止无限循环
+  if(depth > 10) {
+    printf("follow_symlink: depth limit exceeded\n");
+    iunlockput(ip);
+    return 0;
+  }
+  
+  // 读取符号链接的目标路径
+  char target[MAXPATH];
+  
+  // 使用memset清零
+  memset(target, 0, MAXPATH);
+  
+  printf("follow_symlink: depth=%d, reading symlink content\n", depth);
+  
+  // 读取符号链接内容（目标路径）
+  int bytes_read = readi(ip, 0, (uint64)target, 0, MAXPATH);
+  if(bytes_read < 0) {
+    printf("follow_symlink: readi failed\n");
+    iunlockput(ip);
+    return 0;
+  }
+  
+  printf("follow_symlink: target='%s'\n", target);
+  
+  // 释放当前inode
+  iunlockput(ip);
+  
+  // 查找目标路径
+  begin_op();
+  printf("follow_symlink: looking up target '%s'\n", target);
+  struct inode *next = namei(target);
+  if(next == 0) {
+    printf("follow_symlink: target not found\n");
+    end_op();
+    return 0;
+  }
+  
+  ilock(next);
+  end_op();
+  
+  printf("follow_symlink: found target, type=%d\n", next->type);
+  
+  // 如果目标也是符号链接，递归跟随
+  if(next->type == T_SYMLINK && !(omode & O_NOFOLLOW)) {
+    printf("follow_symlink: target is also symlink, recursing\n");
+    return follow_symlink(next, omode, depth + 1);
+  }
+  
+  printf("follow_symlink: returning final inode type=%d\n", next->type);
+  return next;
+}
+
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
 static int
@@ -248,25 +305,39 @@ create(char *path, short type, short major, short minor)
   struct inode *ip, *dp;
   char name[DIRSIZ];
 
-  if((dp = nameiparent(path, name)) == 0)
+  printf("create: path='%s', type=%d\n", path, type);
+  
+  if((dp = nameiparent(path, name)) == 0) {
+    printf("create: nameiparent failed\n");
     return 0;
+  }
 
+  printf("create: parent inode found, name='%s'\n", name);
   ilock(dp);
 
   if((ip = dirlookup(dp, name, 0)) != 0){
+    printf("create: file already exists, type=%d\n", ip->type);
     iunlockput(dp);
     ilock(ip);
-    if(type == T_FILE && (ip->type == T_FILE || ip->type == T_DEVICE))
+    // 允许创建符号链接，或者普通文件/设备文件
+    if((type == T_FILE && (ip->type == T_FILE || ip->type == T_DEVICE)) ||
+      (type == T_SYMLINK && ip->type == T_SYMLINK)) {
+      printf("create: returning existing inode\n");
       return ip;
+    }
+    printf("create: type mismatch, existing type=%d, requested type=%d\n", ip->type, type);
     iunlockput(ip);
     return 0;
   }
 
+  printf("create: allocating new inode\n");
   if((ip = ialloc(dp->dev, type)) == 0){
+    printf("create: ialloc failed\n");
     iunlockput(dp);
     return 0;
   }
 
+  printf("create: new inode allocated\n");
   ilock(ip);
   ip->major = major;
   ip->minor = minor;
@@ -279,6 +350,7 @@ create(char *path, short type, short major, short minor)
       goto fail;
   }
 
+  printf("create: linking to parent directory\n");
   if(dirlink(dp, name, ip->inum) < 0)
     goto fail;
 
@@ -290,14 +362,83 @@ create(char *path, short type, short major, short minor)
 
   iunlockput(dp);
 
+  printf("create: success, returning inode\n");
   return ip;
 
  fail:
   // something went wrong. de-allocate ip.
+  printf("create: failed, deallocating\n");
   ip->nlink = 0;
   iupdate(ip);
   iunlockput(ip);
   iunlockput(dp);
+  return 0;
+}
+
+// 计算字符串长度的辅助函数
+static int
+string_length(const char *s)
+{
+  int len = 0;
+  while(s[len] != '\0' && len < MAXPATH) {
+    len++;
+  }
+  return len;
+}
+
+// 符号链接系统调用实现
+uint64
+sys_symlink(void)
+{
+  char target[MAXPATH], path[MAXPATH];
+  struct inode *ip;
+  
+  // 获取参数
+  if(argstr(0, target, MAXPATH) < 0 || argstr(1, path, MAXPATH) < 0)
+    return -1;
+  
+  printf("sys_symlink: creating symlink '%s' -> '%s'\n", path, target);
+  
+  printf("sys_symlink: calling begin_op()\n");
+  begin_op();
+  printf("sys_symlink: begin_op() returned\n");
+  
+  // 创建符号链接文件 - create() 返回已锁定的inode
+  printf("sys_symlink: calling create()\n");
+  ip = create(path, T_SYMLINK, 0, 0);
+  printf("sys_symlink: create() returned, ip=%p\n", ip);
+  if(ip == 0) {
+    printf("sys_symlink: create failed\n");
+    end_op();
+    return -1;
+  }
+  
+  // 注意：create() 已经锁定了inode，不需要再次调用ilock()
+  printf("sys_symlink: create() already locked the inode, skipping ilock()\n");
+  
+  // 计算目标路径长度
+  int target_len = string_length(target);
+  printf("sys_symlink: target_len=%d\n", target_len);
+  
+  // 将目标路径写入符号链接文件的数据块
+  printf("sys_symlink: calling writei()\n");
+  int bytes_written = writei(ip, 0, (uint64)target, 0, target_len + 1);
+  printf("sys_symlink: writei() returned, bytes_written=%d\n", bytes_written);
+  if(bytes_written < 0) {
+    printf("sys_symlink: writei failed, wrote %d bytes\n", bytes_written);
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+  
+  printf("sys_symlink: wrote %d bytes to symlink\n", bytes_written);
+  
+  printf("sys_symlink: calling iunlockput()\n");
+  iunlockput(ip);
+  printf("sys_symlink: calling end_op()\n");
+  end_op();
+  
+  printf("sys_symlink: success\n");
   return 0;
 }
 
@@ -314,21 +455,42 @@ sys_open(void)
   if((n = argstr(0, path, MAXPATH)) < 0)
     return -1;
 
+  printf("sys_open: opening '%s' with omode=0x%x\n", path, omode);
+  
   begin_op();
 
   if(omode & O_CREATE){
+    printf("sys_open: O_CREATE flag set\n");
     ip = create(path, T_FILE, 0, 0);
     if(ip == 0){
+      printf("sys_open: create failed\n");
       end_op();
       return -1;
     }
   } else {
     if((ip = namei(path)) == 0){
+      printf("sys_open: namei failed for '%s'\n", path);
       end_op();
       return -1;
     }
     ilock(ip);
+    
+    printf("sys_open: found inode type=%d\n", ip->type);
+    
+    // 处理符号链接
+    if(ip->type == T_SYMLINK && !(omode & O_NOFOLLOW)) {
+      printf("sys_open: following symlink\n");
+      // 递归跟随符号链接
+      ip = follow_symlink(ip, omode, 0);
+      if(ip == 0) {
+        printf("sys_open: follow_symlink failed\n");
+        end_op();
+        return -1;
+      }
+    }
+    
     if(ip->type == T_DIR && omode != O_RDONLY){
+      printf("sys_open: cannot write to directory\n");
       iunlockput(ip);
       end_op();
       return -1;
@@ -367,6 +529,7 @@ sys_open(void)
   iunlock(ip);
   end_op();
 
+  printf("sys_open: success, fd=%d\n", fd);
   return fd;
 }
 

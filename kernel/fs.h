@@ -1,7 +1,6 @@
 // On-disk file system format.
 // Both the kernel and user programs use this header file.
 
-
 #define ROOTINO  1   // root i-number
 #define BSIZE 1024  // block size
 
@@ -24,9 +23,11 @@ struct superblock {
 
 #define FSMAGIC 0x10203040
 
-#define NDIRECT 12
-#define NINDIRECT (BSIZE / sizeof(uint))
-#define MAXFILE (NDIRECT + NINDIRECT)
+// ****** 这是第一个需要修改的地方 ******
+#define NDIRECT 11 // 从 12 改为 11，为双重间接块腾出一个直接块的位置
+#define NINDIRECT (BSIZE / sizeof(uint)) // 保持不变，每个间接块256个地址
+#define MAXFILE (NDIRECT + NINDIRECT + NINDIRECT * NINDIRECT) // 新公式：11 + 256 + 256*256
+// **************************************
 
 // On-disk inode structure
 struct dinode {
@@ -35,7 +36,9 @@ struct dinode {
   short minor;          // Minor device number (T_DEVICE only)
   short nlink;          // Number of links to inode in file system
   uint size;            // Size of file (bytes)
-  uint addrs[NDIRECT+1];   // Data block addresses
+  // ****** 这是第二个需要修改的地方 ******
+  uint addrs[NDIRECT + 2];   // 从 [NDIRECT+1] 改为 [NDIRECT+2]，即从13个元素改为13个元素 (11+2)
+  // **************************************
 };
 
 // Inodes per block.
@@ -59,4 +62,3 @@ struct dirent {
   ushort inum;
   char name[DIRSIZ] __attribute__((nonstring));
 };
-
