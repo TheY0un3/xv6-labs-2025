@@ -3,8 +3,12 @@
 #include "memlayout.h"
 #include "riscv.h"
 #include "spinlock.h"
+#include "sleeplock.h"  // 必须在 file.h 之前
+#include "fs.h"         // 必须在 file.h 之前
+#include "file.h"       // 依赖 sleeplock.h 和 fs.h
 #include "proc.h"
 #include "defs.h"
+#include "fcntl.h"
 
 struct cpu cpus[NCPU];
 
@@ -25,6 +29,78 @@ extern char trampoline[]; // trampoline.S
 // memory model when using p->parent.
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
+
+// 进程退出时清理所有VMA
+// 7. kernel/proc.c - 修改 proc_freevma 函数，释放脏页位图
+// static void
+// proc_freevma(struct proc *p)
+// {
+//   for(int i = 0; i < NVMA; i++) {
+//     if(p->vma[i].used) {
+//       struct vma *vma = &p->vma[i];
+      
+//       // 如果是MAP_SHARED，写回所有脏页
+//       if(vma->flags == MAP_SHARED) {
+//         begin_op();
+        
+//         for(uint64 offset = 0; offset < vma->len; offset += PGSIZE) {
+//           uint64 page = vma->addr + offset;
+//           pte_t *pte = walk(p->pagetable, page, 0);
+//           if(pte == 0 || (*pte & PTE_V) == 0)
+//             continue;
+          
+//           // 只写回脏页
+//           int page_idx = offset / PGSIZE;
+//           int byte_idx = page_idx / 8;
+//           int bit_idx = page_idx % 8;
+          
+//           if(vma->dirty && (vma->dirty[byte_idx] & (1 << bit_idx))) {
+//             uint64 pa = PTE2PA(*pte);
+//             uint64 file_offset = vma->offset + offset;
+            
+//             ilock(vma->f->ip);
+//             int n = PGSIZE;
+//             if(file_offset + n > vma->f->ip->size) {
+//               n = vma->f->ip->size - file_offset;
+//             }
+//             if(n > 0) {
+//               writei(vma->f->ip, 0, pa, file_offset, n);
+//             }
+//             iupdate(vma->f->ip);
+//             iunlock(vma->f->ip);
+//           }
+//         }
+//         end_op();
+//       }
+      
+//       // ✅ 只清除 PTE，不释放物理页（让 uvmunmap 在后面统一做）
+//       uint64 start_page = PGROUNDDOWN(vma->addr);
+//       uint64 npages = (vma->len + PGSIZE - 1) / PGSIZE;
+      
+//       for(uint64 va = start_page; va < start_page + npages * PGSIZE; va += PGSIZE) {
+//         pte_t *pte = walk(p->pagetable, va, 0);
+//         if(pte && (*pte & PTE_V)) {
+//           // ✅ 只清除 PTE 标志，不释放物理页
+//           *pte = 0;
+//         }
+//       }
+      
+//       // 释放文件引用
+//       if(vma->f) {
+//         fileclose(vma->f);
+//         vma->f = 0;
+//       }
+      
+//       // 释放脏页位图
+//       if(vma->dirty) {
+//         kfree(vma->dirty);
+//         vma->dirty = 0;
+//       }
+      
+//       vma->used = 0;
+//     }
+//   }
+// }
 
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
@@ -106,6 +182,7 @@ allocpid()
 // If found, initialize state required to run in the kernel,
 // and return with p->lock held.
 // If there are no free procs, or a memory allocation fails, return 0.
+// kernel/proc.c - 完整的 allocproc 函数
 static struct proc*
 allocproc(void)
 {
@@ -119,7 +196,7 @@ allocproc(void)
       release(&p->lock);
     }
   }
-  return 0;
+  return 0;  // 没有空闲进程槽位
 
 found:
   p->pid = allocpid();
@@ -140,11 +217,24 @@ found:
     return 0;
   }
 
-  // Set up new context to start executing at forkret,
-  // which returns to user space.
+  // Set up new context to start executing at forkret.
   memset(&p->context, 0, sizeof(p->context));
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
+
+  // 初始化VMA数组
+  for(int i = 0; i < NVMA; i++) {
+    p->vma[i].used = 0;
+    p->vma[i].addr = 0;
+    p->vma[i].len = 0;
+    p->vma[i].prot = 0;
+    p->vma[i].flags = 0;
+    p->vma[i].f = 0;
+    p->vma[i].offset = 0;
+    p->vma[i].dirty = 0;
+  }
+  
+  p->mmap_base = 0;
 
   return p;
 }
@@ -155,11 +245,12 @@ found:
 static void
 freeproc(struct proc *p)
 {
+  // VMA 资源已经在 kexit 中释放了，这里只需要释放进程结构本身
   if(p->trapframe)
     kfree((void*)p->trapframe);
   p->trapframe = 0;
-  if(p->pagetable)
-    proc_freepagetable(p->pagetable, p->sz);
+  
+  // 页表已经在 kexit 中释放了
   p->pagetable = 0;
   p->sz = 0;
   p->pid = 0;
@@ -241,10 +332,12 @@ growproc(int n)
 
   sz = p->sz;
   if(n > 0){
+    // ✅ 扩展：不检查mmap区域，让uvmalloc处理
     if((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
       return -1;
     }
   } else if(n < 0){
+    // ✅ 收缩：直接释放，不检查任何边界
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
   p->sz = sz;
@@ -253,6 +346,8 @@ growproc(int n)
 
 // Create a new process, copying the parent.
 // Sets up child kernel stack to return as if from fork() system call.
+// kernel/proc.c - 完整的 kfork 函数（只复制VMA元数据）
+// 6. kernel/proc.c - 修改 kfork 函数，复制脏页位图
 int
 kfork(void)
 {
@@ -284,6 +379,34 @@ kfork(void)
     if(p->ofile[i])
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
+
+  // 复制父进程的VMA到子进程
+  for(i = 0; i < NVMA; i++) {
+    if(p->vma[i].used) {
+      np->vma[i] = p->vma[i];
+      if(np->vma[i].f) {
+        np->vma[i].f = filedup(np->vma[i].f);
+      }
+      if(p->vma[i].dirty) {
+        np->vma[i].dirty = kalloc();
+        if(np->vma[i].dirty == 0) {
+          // 内存不足，清理并返回错误
+          for(int j = 0; j < i; j++) {
+            if(np->vma[j].dirty) {
+              kfree(np->vma[j].dirty);
+              np->vma[j].dirty = 0;
+            }
+          }
+          freeproc(np);
+          release(&np->lock);
+          return -1;
+        }
+        memmove(np->vma[i].dirty, p->vma[i].dirty, PGSIZE);
+      }
+    }
+  }
+  
+  np->mmap_base = p->mmap_base;
 
   safestrcpy(np->name, p->name, sizeof(p->name));
 
@@ -328,11 +451,58 @@ kexit(int status)
   if(p == initproc)
     panic("init exiting");
 
+  // ==========================================================
+  // 1. 彻底清理 mmap 映射区域
+  // 必须在释放页表(proc_freepagetable)之前完成，否则会触发 freewalk panic
+  // ==========================================================
+  for(int i = 0; i < NVMA; i++) {
+    struct vma *v = &p->vma[i];
+    if(v->used) {
+      // 1.1 计算对齐后的范围
+      // 务必使用 PGROUNDDOWN/UP，防止因为长度不对齐导致漏掉最后一页
+      uint64 start = PGROUNDDOWN(v->addr);
+      uint64 end = PGROUNDUP(v->addr + v->len); 
+
+      // 1.2 手动遍历页表，处理 Lazy Allocation 的情况
+      // 注意：不能直接用 uvmunmap，因为它遇到未映射的页会 panic
+      for(uint64 va = start; va < end; va += PGSIZE){
+        pte_t *pte = walk(p->pagetable, va, 0);
+        
+        // 只有当 PTE 存在且有效(PTE_V)时才处理
+        if(pte && (*pte & PTE_V)){
+          uint64 pa = PTE2PA(*pte);
+          // A. 释放物理内存 (解决 fork error / OOM)
+          kfree((void*)pa); 
+          // B. 必须清空 PTE (解决 freewalk: leaf panic)
+          *pte = 0;         
+        }
+      }
+
+      // 1.3 释放文件引用
+      if(v->f) {
+        fileclose(v->f);
+        v->f = 0;
+      }
+      
+      // 1.4 释放 dirty bitmap (如果有)
+      if(v->dirty) {
+        kfree(v->dirty);
+        v->dirty = 0;
+      }
+
+      // 标记为未使用
+      v->used = 0;
+    }
+  }
+
+  // ==========================================================
+  // 2. 标准进程资源释放
+  // ==========================================================
+
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){
     if(p->ofile[fd]){
-      struct file *f = p->ofile[fd];
-      fileclose(f);
+      fileclose(p->ofile[fd]);
       p->ofile[fd] = 0;
     }
   }
@@ -342,26 +512,28 @@ kexit(int status)
   end_op();
   p->cwd = 0;
 
+  // 释放进程的基础内存 (Text/Data/Stack/Heap)
+  // 此时 mmap 的 PTE 应该已经被上面的循环全部清零了，不会再触发 freewalk panic
+  if(p->pagetable) {
+    proc_freepagetable(p->pagetable, p->sz);
+  }
+  p->sz = 0;
+  p->pagetable = 0;
+
   acquire(&wait_lock);
-
-  // Give any children to init.
   reparent(p);
-
-  // Parent might be sleeping in wait().
   wakeup(p->parent);
   
   acquire(&p->lock);
-
   p->xstate = status;
   p->state = ZOMBIE;
-
+  
   release(&wait_lock);
 
   // Jump into the scheduler, never to return.
   sched();
   panic("zombie exit");
 }
-
 // Wait for a child process to exit and return its pid.
 // Return -1 if this process has no children.
 int

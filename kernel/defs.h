@@ -23,6 +23,7 @@ void            brelse(struct buf*);
 void            bwrite(struct buf*);
 void            bpin(struct buf*);
 void            bunpin(struct buf*);
+void            bcache_invalidate(uint, uint);
 
 // console.c
 void            consoleinit(void);
@@ -64,8 +65,13 @@ void            ireclaim(int);
 
 // kalloc.c
 void*           kalloc(void);
-void            kfree(void *);
+void            kfree(void*);
 void            kinit(void);
+void            kref(void*);        // 增加引用计数
+void            kdecref(void*);     // 减少引用计数
+int             get_page_ref(void*);// 获取引用计数
+void            kref_pa(uint64);    // 兼容接口
+void            kdecref_pa(uint64); // 兼容接口
 
 // log.c
 void            initlog(int, struct superblock*);

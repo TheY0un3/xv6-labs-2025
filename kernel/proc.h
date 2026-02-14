@@ -81,6 +81,27 @@ struct trapframe {
 
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
+// 定义size_t和off_t类型
+typedef unsigned long size_t;
+typedef long off_t;
+
+// 前向声明struct file，避免循环依赖
+struct file;
+
+// Virtual Memory Area structure for mmap
+#define NVMA 16  // Maximum number of VMAs per process
+
+struct vma {
+  int used;              // 该VMA是否被使用
+  uint64 addr;           // 起始虚拟地址
+  size_t len;           // 映射长度（字节）
+  int prot;             // 权限：PROT_READ/PROT_WRITE
+  int flags;            // MAP_SHARED 或 MAP_PRIVATE
+  struct file *f;       // 映射的文件
+  off_t offset;         // 文件内偏移（实验假设为0）
+  char *dirty;
+};
+
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -103,5 +124,7 @@ struct proc {
   struct context context;      // swtch() here to run process
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
-  char name[16];               // Process name (debugging)
+  char name[16];              // Process name (debugging)
+  struct vma vma[NVMA];       // VMA数组，记录mmap映射的区域
+  uint64 mmap_base;           // ✅ 记录mmap区域的起始地址
 };

@@ -1,9 +1,3 @@
-//
-// File-system system calls.
-// Mostly argument checking, since we don't trust
-// user code, and calls into file.c and fs.c.
-//
-
 #include "types.h"
 #include "riscv.h"
 #include "defs.h"
@@ -15,6 +9,7 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "fcntl.h"
+#include "memlayout.h"
 
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
@@ -91,6 +86,10 @@ sys_write(void)
   if(argfd(0, 0, &f) < 0)
     return -1;
 
+  if(p >= KERNBASE || p + n >= KERNBASE) {
+    return -1; 
+  }
+
   return filewrite(f, p, n);
 }
 
@@ -119,7 +118,6 @@ sys_fstat(void)
   return filestat(f, st);
 }
 
-// Create the path new as a link to the same inode as old.
 uint64
 sys_link(void)
 {
@@ -169,7 +167,6 @@ bad:
   return -1;
 }
 
-// Is the directory dp empty except for "." and ".." ?
 static int
 isdirempty(struct inode *dp)
 {
@@ -204,7 +201,6 @@ sys_unlink(void)
 
   ilock(dp);
 
-  // Cannot unlink "." or "..".
   if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0)
     goto bad;
 
@@ -273,8 +269,7 @@ create(char *path, short type, short major, short minor)
   ip->nlink = 1;
   iupdate(ip);
 
-  if(type == T_DIR){  // Create . and .. entries.
-    // No ip->nlink++ for ".": avoid cyclic ref count.
+  if(type == T_DIR){
     if(dirlink(ip, ".", ip->inum) < 0 || dirlink(ip, "..", dp->inum) < 0)
       goto fail;
   }
@@ -283,8 +278,7 @@ create(char *path, short type, short major, short minor)
     goto fail;
 
   if(type == T_DIR){
-    // now that success is guaranteed:
-    dp->nlink++;  // for ".."
+    dp->nlink++;
     iupdate(dp);
   }
 
@@ -293,7 +287,6 @@ create(char *path, short type, short major, short minor)
   return ip;
 
  fail:
-  // something went wrong. de-allocate ip.
   ip->nlink = 0;
   iupdate(ip);
   iunlockput(ip);
@@ -501,5 +494,326 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+// ============= mmap 和 munmap 实现 =============
+
+static struct vma*
+find_free_vma(struct proc *p)
+{
+  for(int i = 0; i < NVMA; i++) {
+    if(p->vma[i].used == 0) {
+      return &p->vma[i];
+    }
+  }
+  return 0;
+}
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr;
+  int len, prot, flags, fd;
+  off_t offset;
+  struct file *f;
+  struct proc *p = myproc();
+  
+  argaddr(0, &addr);
+  argint(1, &len);
+  argint(2, &prot);
+  argint(3, &flags);
+  if(argfd(4, &fd, &f) < 0) {
+    return -1;
+  }
+  argaddr(5, (uint64*)&offset);
+  
+  if(len == 0) {
+    return -1;
+  }
+  
+  if(flags == MAP_SHARED) {
+    if((prot & PROT_WRITE) && !f->writable) {
+      return -1;
+    }
+  }
+  
+  if(!f->readable) {
+    return -1;
+  }
+  
+  struct vma *vma = find_free_vma(p);
+  if(vma == 0) {
+    return -1;
+  }
+  
+  uint64 map_addr = PGROUNDUP(p->sz);
+  uint64 map_len = PGROUNDUP(len);
+  
+  if(map_addr + map_len > TRAMPOLINE) {
+    return -1;
+  }
+  
+  if(p->mmap_base == 0 || map_addr < p->mmap_base) {
+    p->mmap_base = map_addr;
+  }
+  
+  p->sz = map_addr + map_len;
+  
+  char *dirty = kalloc();
+  if(dirty == 0) {
+    return -1;
+  }
+  memset(dirty, 0, PGSIZE);
+  
+  vma->used = 1;
+  vma->addr = map_addr;
+  vma->len = map_len;
+  vma->prot = prot;
+  vma->flags = flags;
+  vma->f = filedup(f);
+  vma->offset = offset;
+  vma->dirty = dirty;
+  
+  return map_addr;
+}
+
+static void
+writeback_shared_page(struct proc *p, struct vma *vma, uint64 va)
+{
+  if(vma->flags != MAP_SHARED) {
+    return;
+  }
+  
+  pte_t *pte = walk(p->pagetable, va, 0);
+  if(pte == 0 || (*pte & PTE_V) == 0) {
+    return;
+  }
+  
+  uint64 offset = va - vma->addr;
+  int page_idx = offset / PGSIZE;
+  int byte_idx = page_idx / 8;
+  int bit_idx = page_idx % 8;
+  
+  if(vma->dirty == 0) {
+    return;
+  }
+  
+  if((vma->dirty[byte_idx] & (1 << bit_idx)) == 0) {
+    return;
+  }
+  
+  uint64 pa = PTE2PA(*pte);
+  uint64 file_offset = vma->offset + offset;
+  
+  begin_op();
+  ilock(vma->f->ip);
+  
+  int n = PGSIZE;
+  if(file_offset + n > vma->f->ip->size) {
+    n = vma->f->ip->size - file_offset;
+  }
+  
+  if(n > 0) {
+    writei(vma->f->ip, 0, pa, file_offset, n);
+  }
+  
+  iupdate(vma->f->ip);
+  iunlock(vma->f->ip);
+  end_op();
+  
+  vma->dirty[byte_idx] &= ~(1 << bit_idx);
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr;
+  int len;
+  struct proc *p = myproc();
+  
+  argaddr(0, &addr);
+  argint(1, &len);
+  
+  if(len == 0) return -1;
+  
+  addr = PGROUNDDOWN(addr);
+  len = PGROUNDUP(len);
+  uint64 end = addr + len;
+  
+  for(int i = 0; i < NVMA; i++) {
+    if(!p->vma[i].used) continue;
+    
+    struct vma *vma = &p->vma[i];
+    uint64 vma_start = vma->addr;
+    uint64 vma_end = vma->addr + vma->len;
+    
+    if(end <= vma_start || addr >= vma_end) continue;
+    
+    uint64 unmap_start = addr < vma_start ? vma_start : addr;
+    uint64 unmap_end = end > vma_end ? vma_end : end;
+    uint64 unmap_len = unmap_end - unmap_start;
+    
+    // 1. 写回脏页
+    if(vma->flags == MAP_SHARED) {
+      for(uint64 va = unmap_start; va < unmap_end; va += PGSIZE) {
+        writeback_shared_page(p, vma, va);
+      }
+    }
+    
+    // 2. 释放物理内存
+    for(uint64 va = unmap_start; va < unmap_end; va += PGSIZE) {
+      pte_t *pte = walk(p->pagetable, va, 0);
+      if(pte && (*pte & PTE_V)) {
+        kfree((void*)PTE2PA(*pte));
+        *pte = 0;
+      }
+    }
+    
+    // 3. 更新 VMA 元数据
+    if(unmap_start == vma_start && unmap_end == vma_end) {
+      // 全部释放
+      if(vma->f) fileclose(vma->f);
+      if(vma->dirty) kfree(vma->dirty);
+      memset(vma, 0, sizeof(*vma));
+    } 
+    else if(unmap_start == vma_start) {
+      // ✅ 释放开头：必须移动脏页位图！
+      if(vma->dirty) {
+         uint64 shift = unmap_len / PGSIZE;
+         uint64 new_len_pages = (vma->len - unmap_len) / PGSIZE;
+         // 将后面的位向前移动
+         for(int k = 0; k < new_len_pages; k++) {
+             int src = k + shift;
+             int dst = k;
+             int src_byte = src / 8;
+             int src_bit  = src % 8;
+             int dst_byte = dst / 8;
+             int dst_bit  = dst % 8;
+             
+             if(vma->dirty[src_byte] & (1 << src_bit)) {
+                 vma->dirty[dst_byte] |= (1 << dst_bit);
+             } else {
+                 vma->dirty[dst_byte] &= ~(1 << dst_bit);
+             }
+         }
+      }
+
+      vma->addr = unmap_end;
+      vma->len -= unmap_len;
+      vma->offset += unmap_len;
+    } 
+    else if(unmap_end == vma_end) {
+      // 释放结尾
+      vma->len -= unmap_len;
+    } 
+  }
+  
+  return 0;
+}
+
+int
+mmap_fault(struct proc *p, uint64 va, int write)
+{
+  struct vma *vma = 0;
+  
+  if(va >= MAXVA || va < PGROUNDDOWN(p->trapframe->sp)) {
+    return -1;
+  }
+  
+  for(int i = 0; i < NVMA; i++) {
+    if(p->vma[i].used) {
+      if(va >= p->vma[i].addr && va < p->vma[i].addr + p->vma[i].len) {
+        vma = &p->vma[i];
+        break;
+      }
+    }
+  }
+  
+  if(vma == 0) {
+    return -1;
+  }
+  
+  // 1. 检查权限
+  // 如果是读操作，但VMA没有读权限
+  if(!write && !(vma->prot & PROT_READ)) return -1;
+  // 如果是写操作，但VMA没有写权限
+  if(write && !(vma->prot & PROT_WRITE)) return -1;
+  
+  uint64 fault_page = PGROUNDDOWN(va);
+  uint64 offset = fault_page - vma->addr;
+  
+  pte_t *pte = walk(p->pagetable, fault_page, 0);
+  if(pte != 0 && (*pte & PTE_V) != 0) {
+    // 页面已存在（说明之前是只读映射），现在触发了写错误
+    if(write && !(*pte & PTE_W) && (vma->prot & PROT_WRITE)) {
+      *pte |= PTE_W; // 升级为可写
+      
+      // 标记脏页
+      int page_idx = offset / PGSIZE;
+      int byte_idx = page_idx / 8;
+      int bit_idx = page_idx % 8;
+      if(vma->dirty) {
+        vma->dirty[byte_idx] |= (1 << bit_idx);
+      }
+      return 0;
+    }
+    return 0; // 其他情况（如重复读fault）直接返回
+  }
+  
+  // 2. 分配新页
+  char *mem = kalloc();
+  if(mem == 0) {
+    return -1;
+  }
+  memset(mem, 0, PGSIZE);
+  
+  struct file *f = vma->f;
+  struct inode *ip = f->ip;
+  
+  int n = 0;
+  uint64 file_offset = vma->offset + offset;
+  if(file_offset < ip->size) {
+    n = PGSIZE;
+    if(file_offset + n > ip->size) {
+      n = ip->size - file_offset;
+    }
+    
+    ilock(ip);
+    int r = readi(ip, 0, (uint64)mem, file_offset, n);
+    iunlock(ip);
+    
+    if(r != n) {
+      kfree(mem);
+      return -1;
+    }
+  }
+  
+  // 3. 设置映射权限
+  int perm = PTE_U | PTE_V;
+  if(vma->prot & PROT_READ) perm |= PTE_R;
+  if(vma->prot & PROT_EXEC) perm |= PTE_X;
+  
+  // 关键修正：即使允许写，如果当前是读缺页，也暂不给写权限
+  // 这样下一次写操作时会再次触发fault，从而让我们有机会标记dirty bit
+  if(write && (vma->prot & PROT_WRITE)) {
+    perm |= PTE_W;
+  }
+  
+  if(mappages(p->pagetable, fault_page, PGSIZE, (uint64)mem, perm) != 0) {
+    kfree(mem);
+    return -1;
+  }
+  
+  // 如果是写操作导致的缺页，直接标记脏
+  if(write && vma->flags == MAP_SHARED) {
+    int page_idx = offset / PGSIZE;
+    int byte_idx = page_idx / 8;
+    int bit_idx = page_idx % 8;
+    if(vma->dirty) {
+      vma->dirty[byte_idx] |= (1 << bit_idx);
+    }
+  }
+  
   return 0;
 }

@@ -133,6 +133,35 @@ kexec(char *path, char **argv)
   p->sz = sz;
   p->trapframe->epc = elf.entry;  // initial program counter = ulib.c:start()
   p->trapframe->sp = sp; // initial stack pointer
+
+  // =============================================================
+  // ✅ 修复：在释放旧页表前，必须清理旧进程的 VMA
+  // 否则 proc_freepagetable -> freewalk 会因为发现残留的 PTE 而 panic
+  // =============================================================
+  for(int i = 0; i < NVMA; i++) {
+    if(p->vma[i].used) {
+      struct vma *v = &p->vma[i];
+      uint64 start = PGROUNDDOWN(v->addr);
+      uint64 end = PGROUNDUP(v->addr + v->len);
+
+      // 从旧页表(oldpagetable)中解除映射并释放物理页
+      // 注意：exec 会彻底替换进程，所以这里不需要写回文件，直接释放即可
+      for(uint64 va = start; va < end; va += PGSIZE) {
+        pte_t *pte = walk(oldpagetable, va, 0);
+        if(pte && (*pte & PTE_V)) {
+          kfree((void*)PTE2PA(*pte)); // 释放物理内存
+          *pte = 0;                   // 清空 PTE
+        }
+      }
+
+      // 释放 VMA 资源
+      if(v->f) fileclose(v->f);
+      if(v->dirty) kfree(v->dirty);
+      v->used = 0;
+    }
+  }
+  // =============================================================
+
   proc_freepagetable(oldpagetable, oldsz);
 
   return argc; // this ends up in a0, the first argument to main(argc, argv)

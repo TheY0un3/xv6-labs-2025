@@ -3,18 +3,25 @@
 #include "memlayout.h"
 #include "riscv.h"
 #include "spinlock.h"
+#include "sleeplock.h"
+#include "fs.h"
+#include "file.h"
 #include "proc.h"
 #include "defs.h"
+#include "fcntl.h"
 
 struct spinlock tickslock;
 uint ticks;
 
 extern char trampoline[], uservec[];
-
+extern uint64 vmfault(pagetable_t, uint64, int);
 // in kernelvec.S, calls kerneltrap().
 void kernelvec();
 
 extern int devintr();
+
+// 声明 mmap_fault，实现在 sysfile.c 中
+extern int mmap_fault(struct proc *p, uint64 va, int write);
 
 void
 trapinit(void)
@@ -34,6 +41,7 @@ trapinithart(void)
 // called from, and returns to, trampoline.S
 // return value is user satp for trampoline.S to switch to.
 //
+// kernel/trap.c - 完整的 usertrap 函数（删除重复的写处理）
 uint64
 usertrap(void)
 {
@@ -42,54 +50,76 @@ usertrap(void)
   if((r_sstatus() & SSTATUS_SPP) != 0)
     panic("usertrap: not from user mode");
 
-  // send interrupts and exceptions to kerneltrap(),
-  // since we're now in the kernel.
-  w_stvec((uint64)kernelvec);  //DOC: kernelvec
+  w_stvec((uint64)kernelvec);
 
   struct proc *p = myproc();
   
-  // save user program counter.
   p->trapframe->epc = r_sepc();
   
   if(r_scause() == 8){
-    // system call
-
     if(killed(p))
       kexit(-1);
-
-    // sepc points to the ecall instruction,
-    // but we want to return to the next instruction.
     p->trapframe->epc += 4;
-
-    // an interrupt will change sepc, scause, and sstatus,
-    // so enable only now that we're done with those registers.
     intr_on();
-
     syscall();
   } else if((which_dev = devintr()) != 0){
-    // ok
-  } else if((r_scause() == 15 || r_scause() == 13) &&
-            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
-    // page fault on lazily-allocated page
+  } else if(r_scause() == 13 || r_scause() == 15) {
+    uint64 va = r_stval();
+    int write = (r_scause() == 15);
+    
+    // 内核地址直接杀死进程
+    if(va >= KERNBASE) {
+      p->killed = 1;
+      setkilled(p);
+    }
+    // 用户栈以下地址直接杀死进程
+    else if(va < PGROUNDDOWN(p->trapframe->sp)) {
+      p->killed = 1;
+      setkilled(p);
+    }
+    // 首先尝试 mmap 缺页处理
+    else if(mmap_fault(p, va, write) == 0) {
+      // mmap缺页处理成功
+    }
+    // 然后尝试 lazy allocation（只处理堆内存）
+    else if(va < p->sz) {
+      // 检查是否是 mmap 区域
+      int is_mmap = 0;
+      for(int i = 0; i < NVMA; i++) {
+        if(p->vma[i].used) {
+          if(va >= p->vma[i].addr && va < p->vma[i].addr + p->vma[i].len) {
+            is_mmap = 1;
+            break;
+          }
+        }
+      }
+      
+      if(!is_mmap && vmfault(p->pagetable, va, write) == 0) {
+        // lazy allocation成功
+      } else {
+        p->killed = 1;
+        setkilled(p);
+      }
+    }
+    // 都不是，说明是非法访问
+    else {
+      p->killed = 1;
+      setkilled(p);
+    }
   } else {
-    printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
-    printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
+    p->killed = 1;
     setkilled(p);
   }
 
-  if(killed(p))
-    kexit(-1);
+  if(killed(p)) {
+    kexit(-1);  // 确保退出状态是 -1
+  }
 
-  // give up the CPU if this is a timer interrupt.
   if(which_dev == 2)
     yield();
 
   prepare_return();
-
-  // the user page table to switch to, for trampoline.S
   uint64 satp = MAKE_SATP(p->pagetable);
-
-  // return to trampoline.S; satp value in a0.
   return satp;
 }
 
@@ -216,4 +246,3 @@ devintr()
     return 0;
   }
 }
-

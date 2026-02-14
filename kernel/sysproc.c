@@ -1,11 +1,16 @@
 #include "types.h"
-#include "riscv.h"
-#include "defs.h"
 #include "param.h"
 #include "memlayout.h"
+#include "riscv.h"
 #include "spinlock.h"
+#include "sleeplock.h"
+#include "fs.h"
+#include "file.h"
 #include "proc.h"
+#include "defs.h"
 #include "vm.h"
+#include "fcntl.h"
+// #include <stdint.h>
 
 uint64
 sys_exit(void)
@@ -39,28 +44,24 @@ sys_wait(void)
 uint64
 sys_sbrk(void)
 {
-  uint64 addr;
-  int t;
   int n;
-
+  struct proc *p = myproc();
+  
   argint(0, &n);
-  argint(1, &t);
-  addr = myproc()->sz;
-
-  if(t == SBRK_EAGER || n < 0) {
-    if(growproc(n) < 0) {
+  uint64 oldsz = p->sz;
+  
+  // ✅ 极简版本：不检查任何边界，让底层函数处理
+  if(n > 0){
+    if(growproc(n) < 0)
       return -1;
-    }
-  } else {
-    // Lazily allocate memory for this process: increase its memory
-    // size but don't allocate memory. If the processes uses the
-    // memory, vmfault() will allocate it.
-    if(addr + n < addr)
+  } else if(n < 0){
+    if(growproc(n) < 0)
       return -1;
-    myproc()->sz += n;
   }
-  return addr;
+    
+  return oldsz;
 }
+
 
 uint64
 sys_pause(void)
@@ -105,3 +106,6 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+// mmap 和 munmap 的实现已移到 sysfile.c
+// 这里只保留其他系统调用

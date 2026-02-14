@@ -151,3 +151,34 @@ bunpin(struct buf *b) {
 }
 
 
+void
+bcache_invalidate(uint dev, uint blockno)
+{
+  struct buf *b;
+
+  acquire(&bcache.lock);
+  for(b = bcache.head.next; b != &bcache.head; b = b->next) {
+    if(b->dev == dev && b->blockno == blockno) {
+      printf("bcache_invalidate: found block %d (refcnt=%d)\n", blockno, b->refcnt);
+      
+      // 无论是否忙碌，都标记为无效并清除设备号和块号
+      b->valid = 0;
+      b->dev = 0;
+      b->blockno = 0;
+      
+      // 如果引用计数为0，将其移到链表尾部（LRU位置）
+      if(b->refcnt == 0) {
+        // 从链表中移除
+        b->next->prev = b->prev;
+        b->prev->next = b->next;
+        // 放回链表尾部
+        b->next = &bcache.head;
+        b->prev = bcache.head.prev;
+        bcache.head.prev->next = b;
+        bcache.head.prev = b;
+        printf("bcache_invalidate: moved block %d to LRU\n", blockno);
+      }
+    }
+  }
+  release(&bcache.lock);
+}
